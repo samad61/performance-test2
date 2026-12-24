@@ -2,3 +2,4 @@ timestamp_utc,application,run_id,build,csv_file,rows,test_status,file_action,rem
 2026-12-24T01:12:21Z,performance-test2,51477843358,1,users_001.csv,299,failure,retained in BlazeMeter (set aside),2,,https://github.com/samad61/performance-test2/actions/runs/51477843358,
 2026-12-24T01:12:37Z,performance-test2,51479010492,,users_001.csv,,-,released back into the rotation,,,https://github.com/samad61/performance-test2/actions/runs/51479010492,
 2026-12-24T01:32:20Z,performance-test2,51479010492,2,users_001.csv,299,success,deleted from BlazeMeter,2,https://a.blazemeter.com/app/#/masters/84318253,https://github.com/samad61/performance-test2/actions/runs/51479010492,
+2026-12-24T01:59:15Z,performance-test2,51484363776,3,users_002.csv,299,success,deleted from BlazeMeter,1,https://a.blazemeter.com/app/#/masters/84318388,https://github.com/samad61/performance-test2/actions/runs/51484363776,
