@@ -1,0 +1,256 @@
+# performance-test2: JMeter test through Taurus + BlazeMeter, with one CSV test data file
+# per run taken from a BlazeMeter shared folder (the "pool").
+#
+#   1. select   next unused CSV file in the BlazeMeter folder -> data/selected_users.csv
+#               (no unused file left: rotation stops, log entry + email, no test)
+#   2. test     bzt runs the JMX; every thread reads the selected file (CSV Data Set Config)
+#   3. finish   success -> file deleted from BlazeMeter
+#               failure / cancelled -> file kept in BlazeMeter for troubleshooting and set aside
+#   4. log      logs/csv-rotation-log.csv + data/csv-state.json committed; result emailed
+#
+# Can be started by hand (Run workflow) or called from the existing PERFORMANCE-TEST2 workflow:
+#   jobs:
+#     performance-test:
+#       uses: ./.github/workflows/orchestrator.yml
+#       with: { provisioning: cloud, build_no: "${{ github.run_number }}" }
+#       secrets: inherit
+name: Performance Test Orchestrator (CSV pool)
+
+on:
+  workflow_dispatch:
+    inputs:
+      provisioning:
+        description: "cloud = BlazeMeter engines, local = this runner"
+        type: choice
+        options: [cloud, local]
+        default: cloud
+      build_no:
+        description: "Build number shown in the logs (optional)"
+        type: string
+        default: ""
+      release_file:
+        description: "Put a set-aside CSV file back into the rotation before this run (optional)"
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      provisioning:
+        type: string
+        default: cloud
+      build_no:
+        type: string
+        default: ""
+      release_file:
+        type: string
+        default: ""
+
+# One run at a time for this application: two runs can never take the same CSV file.
+concurrency:
+  group: performance-test2-csv-pool
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  BZT_VERSION: "1.17.4"
+  APPLICATION: performance-test2
+
+jobs:
+  performance-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BZM_API_KEY_ID: ${{ secrets.BLAZEMETER_API_KEY_ID }}
+      BZM_API_KEY_SECRET: ${{ secrets.BLAZEMETER_API_KEY_SECRET }}
+      BZM_POOL_FOLDER_ID: ${{ vars.BZM_POOL_FOLDER_ID }}
+      BZM_WORKSPACE_ID: ${{ vars.BZM_WORKSPACE_ID }}
+      BZM_POOL_FOLDER_NAME: ${{ vars.BZM_POOL_FOLDER_NAME }}
+      BZM_POOL_PATTERN: ${{ vars.BZM_POOL_PATTERN || '*.csv' }}
+      PTEST_POOL_LOW: ${{ vars.PTEST_POOL_LOW || '2' }}
+      SMTP_HOST: ${{ vars.PTEST_SMTP_HOST }}
+      SMTP_PORT: ${{ vars.PTEST_SMTP_PORT }}
+      SMTP_SECURITY: ${{ vars.PTEST_SMTP_SECURITY }}
+      SMTP_USERNAME: ${{ secrets.PTEST_SMTP_USERNAME }}
+      SMTP_PASSWORD: ${{ secrets.PTEST_SMTP_PASSWORD }}
+      MAIL_FROM: ${{ vars.PTEST_MAIL_FROM }}
+      MAIL_TO: ${{ vars.PTEST_MAIL_TO }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      BUILD_NO: ${{ inputs.build_no || github.run_number }}
+      PROVISIONING: ${{ inputs.provisioning || 'cloud' }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check settings
+        run: |
+          missing=0
+          [ -n "$BZM_API_KEY_ID" ] && [ -n "$BZM_API_KEY_SECRET" ] || { echo "::error::Secrets BLAZEMETER_API_KEY_ID / BLAZEMETER_API_KEY_SECRET are not set"; missing=1; }
+          if [ -z "$BZM_POOL_FOLDER_ID" ] && { [ -z "$BZM_WORKSPACE_ID" ] || [ -z "$BZM_POOL_FOLDER_NAME" ]; }; then
+            echo "::error::Set variable BZM_POOL_FOLDER_ID (or BZM_WORKSPACE_ID and BZM_POOL_FOLDER_NAME)"; missing=1
+          fi
+          for f in config/test-config.yml jmeter/performance-test.jmx scripts/blazemeter_pool.py scripts/notify.py; do
+            [ -f "$f" ] || { echo "::error::Missing $f"; missing=1; }
+          done
+          grep -q 'users_file' jmeter/performance-test.jmx 2>/dev/null || echo "::warning::The CSV Data Set Config filename should be \${__P(users_file,selected_users.csv)}"
+          exit "$missing"
+
+      - name: Put a set-aside file back
+        if: inputs.release_file != ''
+        env:
+          RELEASE_FILE: ${{ inputs.release_file }}
+        run: python3 scripts/blazemeter_pool.py release "$RELEASE_FILE" --run-url "$RUN_URL"
+
+      - name: Select the next CSV file from BlazeMeter
+        id: select
+        continue-on-error: true
+        run: python3 scripts/blazemeter_pool.py select --build "$BUILD_NO" --run-url "$RUN_URL"
+
+      - name: Email - rotation stopped (no CSV files left)
+        if: steps.select.outputs.pool_empty == 'true'
+        run: python3 scripts/notify.py --event pool-empty --run-url "$RUN_URL"
+
+      - name: Email - CSV file unusable
+        if: steps.select.outputs.bad_file == 'true'
+        env:
+          FILE: ${{ steps.select.outputs.file }}
+        run: python3 scripts/notify.py --event bad-file --file "$FILE" --note "see the run log" --run-url "$RUN_URL"
+
+      - name: Set up Java (local runs)
+        if: steps.select.outcome == 'success' && env.PROVISIONING == 'local'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache Taurus tools (local runs)
+        if: steps.select.outcome == 'success' && env.PROVISIONING == 'local'
+        uses: actions/cache@v4
+        with:
+          path: ~/.bzt
+          key: bzt-${{ runner.os }}-${{ env.BZT_VERSION }}
+
+      - name: Install Taurus
+        if: steps.select.outcome == 'success'
+        run: python3 -m pip install --quiet "bzt==${BZT_VERSION}"
+
+      - name: Write runtime config (keys stay out of the repo)
+        if: steps.select.outcome == 'success'
+        env:
+          REPORT_NAME: ${{ steps.select.outputs.report_name }}
+        run: |
+          umask 077
+          python3 - <<'PY'
+          import json, os
+          ws = os.environ["GITHUB_WORKSPACE"]
+          token = f'{os.environ["BZM_API_KEY_ID"]}:{os.environ["BZM_API_KEY_SECRET"]}'
+          report = os.environ["REPORT_NAME"]
+          if os.environ["PROVISIONING"] == "cloud":
+              cfg = {"provisioning": "cloud",
+                     "modules": {"cloud": {"token": token, "report-name": report}}}
+          else:
+              cfg = {"provisioning": "local",
+                     "settings": {"artifacts-dir": os.path.join(ws, "artifacts")},
+                     "modules": {"blazemeter": {"token": token, "report-name": report},
+                                 "jmeter": {"properties": {"users_file": os.path.join(ws, "data", "selected_users.csv")}}},
+                     "reporting": [{"module": "blazemeter"},
+                                   {"module": "final-stats", "summary": False, "percentiles": False,
+                                    "test-duration": False,
+                                    "dump-csv": os.path.join(ws, "artifacts", "final-stats.csv")}]}
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "runtime.yml"), "w") as fh:
+              json.dump(cfg, fh)
+          PY
+
+      - name: Run performance test
+        id: test
+        if: steps.select.outcome == 'success'
+        run: |
+          set -o pipefail
+          bzt config/test-config.yml "$RUNNER_TEMP/runtime.yml" -o settings.verbose=false 2>&1 | tee "$RUNNER_TEMP/bzt-console.log"
+
+      - name: Find the BlazeMeter report link
+        id: report
+        if: always() && steps.select.outcome == 'success'
+        run: |
+          rm -f "$RUNNER_TEMP/runtime.yml"
+          url=$(grep -oE 'https://a\.blazemeter\.com/app/#/[A-Za-z0-9/#._-]*masters/[0-9]+[A-Za-z0-9/._-]*' "$RUNNER_TEMP/bzt-console.log" 2>/dev/null | tail -1 || true)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "BlazeMeter report: ${url:-not found in the log}"
+
+      - name: Finish - delete the CSV file (success) or keep it (failure)
+        id: finish
+        if: always() && steps.select.outcome == 'success'
+        env:
+          FILE: ${{ steps.select.outputs.file }}
+          ROWS: ${{ steps.select.outputs.rows }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+          REPORT_URL: ${{ steps.report.outputs.url }}
+        run: |
+          case "$TEST_OUTCOME" in
+            success)   result=success ;;
+            cancelled) result=cancelled ;;
+            *)         result=failure ;;
+          esac
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          python3 scripts/blazemeter_pool.py finish --file "$FILE" --result "$result" --rows "$ROWS" \
+            --build "$BUILD_NO" --report-url "$REPORT_URL" --run-url "$RUN_URL"
+
+      - name: Commit state and execution log
+        if: always() && (steps.select.outputs.file != '' || steps.select.outputs.pool_empty == 'true' || inputs.release_file != '')
+        env:
+          REF: ${{ github.ref_name }}
+          FILE: ${{ steps.select.outputs.file }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/csv-state.json logs/csv-rotation-log.csv 2>/dev/null || true
+          if git diff --cached --quiet; then echo "Nothing to commit"; exit 0; fi
+          git commit -m "${APPLICATION}: CSV rotation log ${FILE:-pool empty} (run ${GITHUB_RUN_ID}) [skip ci]"
+          for i in 1 2 3 4 5; do
+            if git pull --rebase --autostash origin "$REF" && git push origin "HEAD:$REF"; then exit 0; fi
+            echo "Push attempt $i failed, retrying"; sleep $((i * 5))
+          done
+          echo "::error::Could not push data/csv-state.json and the log. BlazeMeter already reflects the run; commit them by hand."
+          exit 1
+
+      - name: Email - test result
+        if: always() && steps.finish.outcome == 'success'
+        env:
+          FILE: ${{ steps.select.outputs.file }}
+          ROWS: ${{ steps.select.outputs.rows }}
+          RESULT: ${{ steps.finish.outputs.result }}
+          ACTION: ${{ steps.finish.outputs.file_action }}
+          REMAINING: ${{ steps.finish.outputs.remaining }}
+          REPORT_URL: ${{ steps.report.outputs.url }}
+        run: |
+          python3 scripts/notify.py --event result --file "$FILE" --rows "$ROWS" --status "$RESULT" \
+            --action "$ACTION" --remaining "$REMAINING" --report-url "$REPORT_URL" --run-url "$RUN_URL"
+
+      - name: Upload test results (local runs)
+        if: always() && env.PROVISIONING == 'local' && steps.test.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-test2-results-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            artifacts/**/*.jtl
+            artifacts/**/jmeter.log
+            artifacts/final-stats.csv
+
+      - name: Stop when no CSV file could be used
+        if: steps.select.outcome != 'success'
+        run: |
+          if [ "${{ steps.select.outputs.pool_empty }}" = "true" ]; then
+            echo "::error::Rotation stopped: no unused CSV file left in BlazeMeter. Upload new files, then run again."
+          else
+            echo "::error::No CSV file could be selected; see the 'Select the next CSV file' step."
+          fi
+          exit 1
