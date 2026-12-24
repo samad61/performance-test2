@@ -101,6 +101,12 @@ jobs:
             [ -f "$f" ] || { echo "::error::Missing $f"; missing=1; }
           done
           grep -q 'users_file' jmeter/performance-test.jmx 2>/dev/null || echo "::warning::The CSV Data Set Config filename should be \${__P(users_file,selected_users.csv)}"
+          echo "Config from commit $(git rev-parse --short HEAD) on ${GITHUB_REF_NAME}:"
+          grep -nE '^\s*project:' config/test-config.yml || true
+          if grep -qE '^\s*project:\s*1234567\b' config/test-config.yml; then
+            echo "::error::config/test-config.yml still has the placeholder project 1234567 on this branch/commit. Set your BlazeMeter project ID (no CSV file was taken)."
+            missing=1
+          fi
           exit "$missing"
 
       - name: Put a set-aside file back
